@@ -105,12 +105,14 @@ type Manager struct {
 	httpClient       *http.Client
 	direct           bool
 	directMarkersDir string
+	procDir          string
 	flushLimit       time.Duration
 	settle           time.Duration
 
 	mu         sync.Mutex
 	unmounting map[string]*unmountWait
 	keyAskedAt map[string]time.Time
+	renewErrs  map[string]error
 
 	confMu sync.Mutex
 }
@@ -127,10 +129,12 @@ func NewManager(systemd system.Systemd, exec system.Executor, creds CredentialSo
 		rcPortBase:       defaultRcPortBase,
 		httpClient:       &http.Client{Timeout: rcTimeout},
 		directMarkersDir: "/var/lib/agent/mounts",
+		procDir:          "/proc",
 		flushLimit:       defaultFlushLimit,
 		settle:           defaultSettle,
 		unmounting:       map[string]*unmountWait{},
 		keyAskedAt:       map[string]time.Time{},
+		renewErrs:        map[string]error{},
 	}
 }
 
@@ -162,6 +166,7 @@ func (m *Manager) mountArgs(spec client.AgentDiskSpec, quotaGB int) []string {
 		"--transfers", "4",
 		"--s3-upload-concurrency", "8",
 		"--s3-chunk-size", "16M",
+		"--s3-copy-cutoff", "256M",
 		"--allow-other",
 		"--daemon-timeout", "10m",
 	}

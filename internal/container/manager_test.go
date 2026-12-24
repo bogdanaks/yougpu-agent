@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -361,7 +362,60 @@ func TestRestartKeepsTheSameContainer(t *testing.T) {
 	}
 }
 
+func TestPauseAndResumeTouchOnlyTheApp(t *testing.T) {
+	ex := &flakyExec{}
+	m := NewManager(ex, &fakePuller{}, "", testLogger())
+
+	if err := m.Pause(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Join(ex.calls, ";") != "docker pause app_container;docker unpause app_container" {
+		t.Fatalf("calls %v", ex.calls)
+	}
+}
+
+func TestPauseWithoutAContainerIsNotAnError(t *testing.T) {
+	for _, msg := range []string{
+		"Error response from daemon: No such container: app_container",
+		"Error response from daemon: container abc is not running",
+	} {
+		m := NewManager(&flakyExec{runErr: errors.New(msg)}, &fakePuller{}, "", testLogger())
+		if err := m.Pause(context.Background()); err != nil {
+			t.Fatalf("%s: %v", msg, err)
+		}
+	}
+	m := NewManager(&flakyExec{runErr: errors.New("Cannot connect to the Docker daemon")}, &fakePuller{}, "", testLogger())
+	if err := m.Pause(context.Background()); err == nil {
+		t.Fatal("failed pause hidden")
+	}
+}
+
+func TestContainerLeftPausedIsResumed(t *testing.T) {
+	spec := sampleSpec()
+	spec.Volumes = nil
+	hash := SpecHash(spec)
+	ex := &flakyExec{inspect: "true|" + hash + "|abc|0|0001-01-01T00:00:00Z|true"}
+	m := NewManager(ex, &fakePuller{}, "", testLogger())
+
+	obs := m.Reconcile(context.Background(), spec, nil)
+
+	if obs.ObservedState != client.ContainerRunning || strings.Join(ex.calls, ";") != "docker unpause app_container" {
+		t.Fatalf("obs %+v calls %v", obs, ex.calls)
+	}
+
+	ex.inspect, ex.calls = "true|"+hash+"|abc|0|0001-01-01T00:00:00Z|false", nil
+	m.Reconcile(context.Background(), spec, nil)
+	if len(ex.calls) != 0 {
+		t.Fatalf("running container touched: %v", ex.calls)
+	}
+}
+
 type flakyExec struct {
+	runErr  error
 	inspect string
 	inspErr error
 	calls   []string
@@ -372,7 +426,7 @@ func (f *flakyExec) Run(_ context.Context, _ time.Duration, name string, args ..
 		return f.inspect, f.inspErr
 	}
 	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
-	return "", nil
+	return "", f.runErr
 }
 
 func TestInspectFailureKeepsLastObservation(t *testing.T) {

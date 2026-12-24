@@ -25,6 +25,7 @@ const (
 	labelManaged     = "yougpu.managed"
 	labelSpecHash    = "yougpu.spec.hash"
 	dockerTimeout    = 5 * time.Second
+	pauseTimeout     = 30 * time.Second
 	pullTimeout      = 10 * time.Minute
 	runTimeout       = 2 * time.Minute
 	restartTimeout   = 2 * time.Minute
@@ -32,6 +33,9 @@ const (
 	maxError         = 1024
 	inspectNoExit    = "no such object"
 	inspectNotFound  = "No such object"
+	containerMissing = "No such container"
+	notRunning       = "is not running"
+	notPaused        = "is not paused"
 	dockerSilent     = "docker не отвечает"
 )
 
@@ -46,6 +50,7 @@ const (
 type Observed struct {
 	Exists   bool
 	Running  bool
+	Paused   bool
 	SpecHash string
 
 	ID         string
@@ -131,6 +136,12 @@ func (m *Manager) Reconcile(ctx context.Context, spec *client.AgentContainerSpec
 		m.log.Warn("container inspect failed, keeping the last observation until the next tick", "err", err)
 		return m.unknown(desiredHash)
 	}
+	if obs.Paused {
+		m.log.Warn("container was left paused, resuming it", "name", m.name)
+		if err := m.Resume(ctx); err != nil {
+			m.log.Error("container resume failed", "err", err)
+		}
+	}
 	m.followRestarts(ctx, obs)
 	result := m.converge(ctx, spec, hasSpec, desiredHash, obs, beforeStart)
 	result.Crash = m.crash
@@ -202,14 +213,14 @@ func (m *Manager) errorReport(hash string, err error) client.AgentContainerObser
 
 func (m *Manager) observe(ctx context.Context) (Observed, error) {
 	out, err := m.exec.Run(ctx, dockerTimeout, "docker", "inspect", m.name,
-		"--format", "{{.State.Running}}|{{index .Config.Labels \""+labelSpecHash+"\"}}|{{.Id}}|{{.RestartCount}}|{{.State.FinishedAt}}")
+		"--format", "{{.State.Running}}|{{index .Config.Labels \""+labelSpecHash+"\"}}|{{.Id}}|{{.RestartCount}}|{{.State.FinishedAt}}|{{.State.Paused}}")
 	if err != nil {
 		if isNotFound(err) {
 			return Observed{}, nil
 		}
 		return Observed{}, err
 	}
-	parts := strings.SplitN(strings.TrimSpace(out), "|", 5)
+	parts := strings.SplitN(strings.TrimSpace(out), "|", 6)
 	obs := Observed{Exists: true}
 	if len(parts) > 0 {
 		obs.Running = strings.TrimSpace(parts[0]) == "true"
@@ -220,7 +231,10 @@ func (m *Manager) observe(ctx context.Context) (Observed, error) {
 			obs.SpecHash = hash
 		}
 	}
-	if len(parts) == 5 {
+	if len(parts) > 5 {
+		obs.Paused = strings.TrimSpace(parts[5]) == "true"
+	}
+	if len(parts) > 4 {
 		obs.ID = strings.TrimSpace(parts[2])
 		obs.Restarts, _ = strconv.Atoi(strings.TrimSpace(parts[3]))
 		obs.FinishedAt, _ = time.Parse(time.RFC3339Nano, strings.TrimSpace(parts[4]))
@@ -346,5 +360,27 @@ func isNotFound(err error) bool {
 
 func (m *Manager) Restart(ctx context.Context) error {
 	_, err := m.exec.Run(ctx, restartTimeout, "docker", "restart", "-t", "30", m.name)
+	return err
+}
+
+func (m *Manager) Pause(ctx context.Context) error {
+	_, err := m.exec.Run(ctx, pauseTimeout, "docker", "pause", m.name)
+	return ignoring(err, containerMissing, notRunning)
+}
+
+func (m *Manager) Resume(ctx context.Context) error {
+	_, err := m.exec.Run(ctx, pauseTimeout, "docker", "unpause", m.name)
+	return ignoring(err, containerMissing, notRunning, notPaused)
+}
+
+func ignoring(err error, texts ...string) error {
+	if err == nil {
+		return nil
+	}
+	for _, text := range texts {
+		if strings.Contains(err.Error(), text) {
+			return nil
+		}
+	}
 	return err
 }

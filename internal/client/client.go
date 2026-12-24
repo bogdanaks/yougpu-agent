@@ -157,11 +157,14 @@ func hasStatus(err error, status int) bool {
 
 func (c *Client) GetStorageCredentials(ctx context.Context, driveID string) (*StorageCredentials, error) {
 	var resp StorageCredentials
-	if err := c.do(ctx, http.MethodPost, "/storage/credentials", StorageCredentialsRequest{DriveID: driveID}, &resp); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/storage/credentials", StorageCredentialsRequest{DriveID: driveID, AcceptsSessionToken: true}, &resp); err != nil {
 		return nil, fmt.Errorf("get storage credentials: %w", err)
 	}
 	if resp.AccessKey == "" || resp.SecretKey == "" || resp.Endpoint == "" {
 		return nil, errors.New("get storage credentials: incomplete key in response")
+	}
+	if resp.SessionToken != "" && resp.ExpiresAt == nil {
+		return nil, errors.New("get storage credentials: temporary key without an expiry")
 	}
 	return &resp, nil
 }

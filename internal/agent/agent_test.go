@@ -90,6 +90,18 @@ type fakeDisk struct {
 	mountErr   error
 	unmountErr error
 	mountIDs   map[string]string
+	renew      func(id string) (bool, error)
+	renewed    []string
+}
+
+func (f *fakeDisk) RenewKey(_ context.Context, spec client.AgentDiskSpec, _ disk.Freezer) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.renewed = append(f.renewed, spec.ID)
+	if f.renew == nil {
+		return false, nil
+	}
+	return f.renew(spec.ID)
 }
 
 func (f *fakeDisk) Mount(_ context.Context, spec client.AgentDiskSpec) error {
@@ -175,6 +187,8 @@ func (f *fakeContainer) Reconcile(_ context.Context, _ *client.AgentContainerSpe
 	return client.AgentContainerObserved{ObservedState: client.ContainerRunning}
 }
 func (f *fakeContainer) SetReporter(func(context.Context, client.AgentContainerObserved)) {}
+func (f *fakeContainer) Pause(context.Context) error                                      { return nil }
+func (f *fakeContainer) Resume(context.Context) error                                     { return nil }
 func (f *fakeContainer) Restart(context.Context) error {
 	f.rec.add("restart")
 	return nil
@@ -549,6 +563,8 @@ func (g *gatedContainer) Reconcile(ctx context.Context, _ *client.AgentContainer
 	return client.AgentContainerObserved{ObservedState: client.ContainerRunning}
 }
 func (g *gatedContainer) SetReporter(func(context.Context, client.AgentContainerObserved)) {}
+func (g *gatedContainer) Pause(context.Context) error                                      { return nil }
+func (g *gatedContainer) Resume(context.Context) error                                     { return nil }
 func (g *gatedContainer) Restart(context.Context) error {
 	g.rec.add("restart")
 	return nil
@@ -1109,6 +1125,86 @@ func TestRemountRestartsRunningContainer(t *testing.T) {
 	}
 }
 
+func TestPlannedRemountKeepsTheContainerRunning(t *testing.T) {
+	rec := &recorder{}
+	a, cl, dk, _, _, _ := newTestAgent(rec, client.AgentSetupObserved{ObservedState: client.SetupReady})
+	dk.set("d1", true)
+	dk.mountIDs = map[string]string{"d1": "inv-1"}
+	spec := specWithWork()
+	spec.Disks = []client.AgentDiskSpec{diskSpec("d1")}
+	a.lastSpec.Store(spec)
+	pass := func(times int) {
+		t.Helper()
+		for range times {
+			if err := a.handleSpec(context.Background(), spec); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	pass(2)
+
+	dk.renew = func(string) (bool, error) {
+		dk.mountIDs["d1"] = "inv-2"
+		dk.renew = nil
+		return true, nil
+	}
+	pass(2)
+	if rec.index("restart") >= 0 {
+		t.Fatalf("planned remount restarted the container: %v", rec.list())
+	}
+	if d := cl.last().Disks[0]; d.ObservedState != client.ObservedMounted || d.LastError != nil {
+		t.Fatalf("disk %+v", d)
+	}
+
+	dk.mu.Lock()
+	dk.mountIDs["d1"] = "inv-3"
+	dk.mu.Unlock()
+	pass(1)
+	if rec.index("restart") < 0 {
+		t.Fatal("unplanned remount must still restart the container")
+	}
+}
+
+func TestFailedKeyRenewalIsReportedOnTheMountedDisk(t *testing.T) {
+	rec := &recorder{}
+	a, cl, dk, _, _, _ := newTestAgent(rec, client.AgentSetupObserved{ObservedState: client.SetupReady})
+	dk.set("d1", true)
+	dk.renew = func(string) (bool, error) { return false, errors.New("storage key: http 502") }
+	spec := specWithWork()
+	spec.Disks = []client.AgentDiskSpec{diskSpec("d1")}
+	a.lastSpec.Store(spec)
+
+	if err := a.handleSpec(context.Background(), spec); err != nil {
+		t.Fatal(err)
+	}
+
+	d := cl.last().Disks[0]
+	if d.ObservedState != client.ObservedMounted || d.LastError == nil || *d.LastError != "storage key: http 502" {
+		t.Fatalf("disk still works, only its key was not renewed: %+v", d)
+	}
+}
+
+func TestOnlyMountedDisksHaveTheirKeysRenewed(t *testing.T) {
+	rec := &recorder{}
+	a, _, dk, _, _, _ := newTestAgent(rec, client.AgentSetupObserved{ObservedState: client.SetupReady})
+	dk.autoMount = true
+	dk.set("d1", true)
+	dk.set("leaving", true)
+	leaving := diskSpec("leaving")
+	leaving.DesiredState = client.DesiredUnmounted
+	spec := specWithWork()
+	spec.Disks = []client.AgentDiskSpec{diskSpec("d1"), diskSpec("new"), leaving}
+	a.lastSpec.Store(spec)
+
+	if err := a.handleSpec(context.Background(), spec); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(dk.renewed) != 1 || dk.renewed[0] != "d1" {
+		t.Fatalf("renewed %v, want only d1", dk.renewed)
+	}
+}
+
 func TestFlushingDiskStaysMounted(t *testing.T) {
 	rec := &recorder{}
 	a, cl, dk, _, _, _ := newTestAgent(rec, client.AgentSetupObserved{ObservedState: client.SetupReady})
@@ -1244,6 +1340,8 @@ func (f *failingRestoreContainer) Reconcile(_ context.Context, _ *client.AgentCo
 }
 func (f *failingRestoreContainer) SetReporter(func(context.Context, client.AgentContainerObserved)) {}
 func (f *failingRestoreContainer) Restart(context.Context) error                                    { return nil }
+func (f *failingRestoreContainer) Pause(context.Context) error                                      { return nil }
+func (f *failingRestoreContainer) Resume(context.Context) error                                     { return nil }
 
 func TestRestoringIsNotSentAfterRestoreFailed(t *testing.T) {
 	rec := &recorder{}
@@ -1324,6 +1422,8 @@ func (h *hashedContainer) Reconcile(context.Context, *client.AgentContainerSpec,
 }
 func (h *hashedContainer) SetReporter(func(context.Context, client.AgentContainerObserved)) {}
 func (h *hashedContainer) Restart(context.Context) error                                    { return nil }
+func (h *hashedContainer) Pause(context.Context) error                                      { return nil }
+func (h *hashedContainer) Resume(context.Context) error                                     { return nil }
 
 func (h *hashedContainer) set(hash string) {
 	h.mu.Lock()

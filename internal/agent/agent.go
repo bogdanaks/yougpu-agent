@@ -44,12 +44,14 @@ type DiskManager interface {
 	MountID(ctx context.Context, id string) (string, error)
 	Uploads(ctx context.Context, id string) (disk.Uploads, error)
 	EnsureRunning(ctx context.Context, id string) error
+	RenewKey(ctx context.Context, spec client.AgentDiskSpec, app disk.Freezer) (bool, error)
 }
 
 type ContainerReconciler interface {
 	Reconcile(ctx context.Context, spec *client.AgentContainerSpec, beforeStart func() bool) client.AgentContainerObserved
 	SetReporter(func(context.Context, client.AgentContainerObserved))
 	Restart(ctx context.Context) error
+	disk.Freezer
 }
 
 type FirewallReconciler interface {
@@ -805,6 +807,8 @@ func (a *Agent) reconcileDisks(ctx context.Context, spec *client.AgentSpec) []cl
 		}
 	}
 
+	notes := a.renewDiskKeys(ctx, spec, observed)
+
 	observed = a.observeDisks(ctx)
 
 	out := make([]client.AgentDiskObserved, 0, len(spec.Disks))
@@ -814,6 +818,9 @@ func (a *Agent) reconcileDisks(ctx context.Context, spec *client.AgentSpec) []cl
 			state = client.ObservedMounted
 		}
 		var lastErr *string
+		if msg, ok := notes[d.ID]; ok {
+			lastErr = &msg
+		}
 		if msg, ok := errs[d.ID]; ok {
 			state = client.ObservedError
 			lastErr = &msg
@@ -825,6 +832,28 @@ func (a *Agent) reconcileDisks(ctx context.Context, spec *client.AgentSpec) []cl
 		})
 	}
 	return out
+}
+
+func (a *Agent) renewDiskKeys(ctx context.Context, spec *client.AgentSpec, observed reconcile.ObservedState) map[string]string {
+	notes := map[string]string{}
+	for _, d := range spec.Disks {
+		if ctx.Err() != nil {
+			break
+		}
+		if d.DesiredState != client.DesiredMounted || !observed.MountedDiskIDs[d.ID] {
+			continue
+		}
+		remounted, err := a.cfg.Disk.RenewKey(ctx, d, a.cfg.Container)
+		if err != nil {
+			a.cfg.Logger.Error("storage key renewal failed", "id", d.ID, "err", err)
+			notes[d.ID] = fetch.Clip(err.Error(), maxError)
+		}
+		if remounted {
+			a.cfg.Logger.Info("disk remounted with a new storage key", "id", d.ID)
+			delete(a.mountIDs, d.ID)
+		}
+	}
+	return notes
 }
 
 func (a *Agent) observeDisks(ctx context.Context) reconcile.ObservedState {

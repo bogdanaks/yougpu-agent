@@ -25,6 +25,7 @@ type fakeSystemd struct {
 	invocations map[string]string
 	calls       []string
 	startErr    error
+	stopErr     error
 	activeErr   error
 	startCheck  func() error
 }
@@ -82,6 +83,9 @@ func (f *fakeSystemd) Start(_ context.Context, u string) error {
 }
 func (f *fakeSystemd) Stop(_ context.Context, u string) error {
 	f.record("stop:" + u)
+	if f.stopErr != nil {
+		return f.stopErr
+	}
 	f.mu.Lock()
 	delete(f.active, u)
 	f.mu.Unlock()

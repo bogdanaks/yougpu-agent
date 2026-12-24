@@ -1,5 +1,7 @@
 package client
 
+import "time"
+
 type AgentSpec struct {
 	Generation int64               `json:"generation"`
 	Lifecycle  SpecLifecycle       `json:"lifecycle"`
@@ -259,12 +261,14 @@ const (
 )
 
 type StorageCredentialsRequest struct {
-	DriveID string `json:"drive_id"`
+	DriveID             string `json:"drive_id"`
+	AcceptsSessionToken bool   `json:"accepts_session_token"`
 }
 
 type StorageCredentials struct {
-	Endpoint     string `json:"endpoint"`
-	AccessKey    string `json:"accessKey"`
-	SecretKey    string `json:"secretKey"`
-	CredentialID string `json:"credentialId"`
+	Endpoint     string     `json:"endpoint"`
+	AccessKey    string     `json:"accessKey"`
+	SecretKey    string     `json:"secretKey"`
+	SessionToken string     `json:"sessionToken"`
+	ExpiresAt    *time.Time `json:"expiresAt"`
 }

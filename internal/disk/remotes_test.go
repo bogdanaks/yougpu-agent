@@ -19,6 +19,8 @@ type fakeKeys struct {
 	prefix string
 	asked  []string
 	err    error
+	clk    *testClock
+	life   time.Duration
 }
 
 func (f *fakeKeys) GetStorageCredentials(_ context.Context, driveID string) (*client.StorageCredentials, error) {
@@ -29,12 +31,16 @@ func (f *fakeKeys) GetStorageCredentials(_ context.Context, driveID string) (*cl
 		return nil, f.err
 	}
 	n := len(f.asked)
-	return &client.StorageCredentials{
-		Endpoint:     "https://s3.example.com",
-		AccessKey:    fmt.Sprintf("AK-%s%s-%d", f.prefix, driveID, n),
-		SecretKey:    fmt.Sprintf("SK-%s%s-%d", f.prefix, driveID, n),
-		CredentialID: fmt.Sprintf("cid-%d", n),
-	}, nil
+	key := &client.StorageCredentials{
+		Endpoint:  "https://s3.example.com",
+		AccessKey: fmt.Sprintf("AK-%s%s-%d", f.prefix, driveID, n),
+		SecretKey: fmt.Sprintf("SK-%s%s-%d", f.prefix, driveID, n),
+	}
+	if f.life > 0 {
+		expires := f.clk.now().Add(f.life)
+		key.SessionToken, key.ExpiresAt = fmt.Sprintf("TOKEN-%s-%d", driveID, n), &expires
+	}
+	return key, nil
 }
 
 func (f *fakeKeys) requests() []string {

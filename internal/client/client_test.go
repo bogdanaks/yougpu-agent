@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 type seen struct {
@@ -125,7 +126,7 @@ func TestStorageCredentialsAreAskedPerDrive(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reply %s: %v", reply, err)
 		}
-		want := StorageCredentials{Endpoint: "https://s3.eu-central-003.backblazeb2.com", AccessKey: "AK", SecretKey: "SK", CredentialID: "cid"}
+		want := StorageCredentials{Endpoint: "https://s3.eu-central-003.backblazeb2.com", AccessKey: "AK", SecretKey: "SK"}
 		if *creds != want {
 			t.Fatalf("creds %+v", creds)
 		}
@@ -136,9 +137,22 @@ func TestStorageCredentialsAreAskedPerDrive(t *testing.T) {
 		if err := json.Unmarshal(got.body, &body); err != nil {
 			t.Fatal(err)
 		}
-		if len(body) != 1 || body["drive_id"] != "d-1" {
+		if len(body) != 2 || body["drive_id"] != "d-1" || body["accepts_session_token"] != true {
 			t.Fatalf("body %s", got.body)
 		}
+	}
+}
+
+func TestTemporaryStorageCredentialsCarryTokenAndExpiry(t *testing.T) {
+	c, _ := backend(t, http.StatusOK, `{"endpoint":"https://a.r2.cloudflarestorage.com","accessKey":"AK","secretKey":"SK","credentialId":"cid","sessionToken":"TOK","expiresAt":"2027-01-23T10:00:00.000Z"}`)
+
+	creds, err := c.GetStorageCredentials(context.Background(), "d-1")
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds.SessionToken != "TOK" || creds.ExpiresAt == nil || !creds.ExpiresAt.Equal(time.Date(2027, 1, 23, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("creds %+v", creds)
 	}
 }
 
@@ -155,6 +169,7 @@ func TestIncompleteStorageCredentialsAreAnError(t *testing.T) {
 		`{"endpoint":"https://s3","secretKey":"SK","credentialId":"cid"}`,
 		`{"endpoint":"https://s3","accessKey":"AK","credentialId":"cid"}`,
 		`{"accessKey":"AK","secretKey":"SK","credentialId":"cid"}`,
+		`{"endpoint":"https://s3","accessKey":"AK","secretKey":"SK","credentialId":"cid","sessionToken":"TOK"}`,
 	} {
 		c, _ := backend(t, http.StatusOK, reply)
 		if _, err := c.GetStorageCredentials(context.Background(), "d-1"); err == nil {

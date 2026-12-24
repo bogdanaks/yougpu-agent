@@ -6,9 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bogdanaks/yougpu-agent/internal/client"
 )
+
+const expiresMark = "# expires_at = "
 
 type confSection struct {
 	name string
@@ -21,16 +24,61 @@ func (m *Manager) ensureRemote(ctx context.Context, driveID string) error {
 	if !driveIDPattern.MatchString(driveID) {
 		return fmt.Errorf("invalid drive id %q", driveID)
 	}
-	m.confMu.Lock()
-	sections, err := m.readConf()
-	m.confMu.Unlock()
+	saved, err := m.remote(driveID)
 	if err != nil {
 		return fmt.Errorf("read rclone config: %w", err)
 	}
-	if findSection(sections, remoteName(driveID)) >= 0 {
+	if saved == nil {
+		return m.renewRemote(ctx, driveID)
+	}
+	left, temporary := m.timeLeft(*saved)
+	if !temporary || left > renewBefore {
 		return nil
 	}
-	return m.renewRemote(ctx, driveID)
+	err = m.renewRemote(ctx, driveID)
+	if err != nil && left > 0 {
+		m.log.Warn("no new storage key, mounting with the old one", "id", driveID, "left", left.String(), "err", err)
+		return nil
+	}
+	return err
+}
+
+func (m *Manager) remote(driveID string) (*confSection, error) {
+	m.confMu.Lock()
+	defer m.confMu.Unlock()
+	sections, err := m.readConf()
+	if err != nil {
+		return nil, err
+	}
+	i := findSection(sections, remoteName(driveID))
+	if i < 0 {
+		return nil, nil
+	}
+	return &sections[i], nil
+}
+
+func (m *Manager) keyLeft(driveID string) (left time.Duration, temporary bool, err error) {
+	saved, err := m.remote(driveID)
+	if err != nil || saved == nil {
+		return 0, false, err
+	}
+	left, temporary = m.timeLeft(*saved)
+	return left, temporary, nil
+}
+
+func (m *Manager) timeLeft(s confSection) (time.Duration, bool) {
+	for _, line := range strings.Split(s.body, "\n") {
+		raw, ok := strings.CutPrefix(strings.TrimSpace(line), expiresMark)
+		if !ok {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return 0, true
+		}
+		return at.Sub(m.now()), true
+	}
+	return 0, false
 }
 
 func (m *Manager) keyRetryDue(driveID string) bool {
@@ -51,18 +99,18 @@ func (m *Manager) renewRemote(ctx context.Context, driveID string) error {
 	if err := m.putRemote(driveID, creds); err != nil {
 		return fmt.Errorf("write rclone config: %w", err)
 	}
-	m.log.Info("storage key written", "id", driveID, "credential_id", creds.CredentialID)
+	m.log.Info("storage key written", "id", driveID, "expires_at", creds.ExpiresAt)
 	return nil
 }
 
 func (m *Manager) putRemote(driveID string, c *client.StorageCredentials) error {
-	for _, v := range []string{c.AccessKey, c.SecretKey, c.Endpoint} {
+	for _, v := range []string{c.AccessKey, c.SecretKey, c.Endpoint, c.SessionToken} {
 		if strings.ContainsAny(v, "\r\n") {
 			return fmt.Errorf("storage key of %s has a malformed value", driveID)
 		}
 	}
 	name := remoteName(driveID)
-	section := confSection{name: name, body: fmt.Sprintf(`[%s]
+	body := fmt.Sprintf(`[%s]
 type = s3
 provider = Other
 env_auth = false
@@ -71,15 +119,25 @@ secret_access_key = %s
 endpoint = %s
 force_path_style = false
 acl = private
-`, name, c.AccessKey, c.SecretKey, c.Endpoint)}
+no_check_bucket = true
+`, name, c.AccessKey, c.SecretKey, c.Endpoint)
+	if c.SessionToken != "" {
+		body += "session_token = " + c.SessionToken + "\n"
+	}
+	if c.ExpiresAt != nil {
+		body += expiresMark + c.ExpiresAt.UTC().Format(time.RFC3339) + "\n"
+	}
+	return m.storeRemote(confSection{name: name, body: body})
+}
 
+func (m *Manager) storeRemote(section confSection) error {
 	m.confMu.Lock()
 	defer m.confMu.Unlock()
 	sections, err := m.readConf()
 	if err != nil {
 		return err
 	}
-	if i := findSection(sections, name); i >= 0 {
+	if i := findSection(sections, section.name); i >= 0 {
 		sections[i] = section
 	} else {
 		sections = append(sections, section)
@@ -101,6 +159,7 @@ func (m *Manager) dropRemote(driveID string) error {
 	}
 	m.mu.Lock()
 	delete(m.keyAskedAt, driveID)
+	delete(m.renewErrs, driveID)
 	m.mu.Unlock()
 	return m.writeConf(append(sections[:i], sections[i+1:]...))
 }
