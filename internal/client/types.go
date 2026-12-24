@@ -176,6 +176,15 @@ type AgentContainerObserved struct {
 	SpecHash      string  `json:"spec_hash,omitempty"`
 	LastError     *string `json:"last_error"`
 	Unresponsive  bool    `json:"unresponsive,omitempty"`
+
+	Crash *AgentContainerCrash `json:"crash,omitempty"`
+}
+
+type AgentContainerCrash struct {
+	Count       int    `json:"count"`
+	ExitCode    *int   `json:"exit_code,omitempty"`
+	OutOfMemory bool   `json:"out_of_memory"`
+	At          string `json:"at"`
 }
 
 type AgentFirewallObserved struct {

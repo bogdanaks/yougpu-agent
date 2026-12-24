@@ -47,6 +47,10 @@ type Observed struct {
 	Exists   bool
 	Running  bool
 	SpecHash string
+
+	ID         string
+	Restarts   int
+	FinishedAt time.Time
 }
 
 type Manager struct {
@@ -57,6 +61,8 @@ type Manager struct {
 	name     string
 	stateDir string
 	last     *client.AgentContainerObserved
+	restarts restarts
+	crash    *client.AgentContainerCrash
 }
 
 func NewManager(exec system.Executor, puller Puller, stateDir string, log *slog.Logger) *Manager {
@@ -125,7 +131,9 @@ func (m *Manager) Reconcile(ctx context.Context, spec *client.AgentContainerSpec
 		m.log.Warn("container inspect failed, keeping the last observation until the next tick", "err", err)
 		return m.unknown(desiredHash)
 	}
+	m.followRestarts(ctx, obs)
 	result := m.converge(ctx, spec, hasSpec, desiredHash, obs, beforeStart)
+	result.Crash = m.crash
 	m.last = &result
 	return result
 }
@@ -167,6 +175,7 @@ func (m *Manager) converge(ctx context.Context, spec *client.AgentContainerSpec,
 			m.log.Warn("container inspect after run failed", "err", err)
 			return client.AgentContainerObserved{ObservedState: client.ContainerRunning, SpecHash: desiredHash}
 		}
+		m.followRestarts(ctx, obs)
 		return m.report(hasSpec, desiredHash, obs, nil)
 	}
 	return m.report(hasSpec, desiredHash, obs, nil)
@@ -193,14 +202,14 @@ func (m *Manager) errorReport(hash string, err error) client.AgentContainerObser
 
 func (m *Manager) observe(ctx context.Context) (Observed, error) {
 	out, err := m.exec.Run(ctx, dockerTimeout, "docker", "inspect", m.name,
-		"--format", "{{.State.Running}}|{{index .Config.Labels \""+labelSpecHash+"\"}}")
+		"--format", "{{.State.Running}}|{{index .Config.Labels \""+labelSpecHash+"\"}}|{{.Id}}|{{.RestartCount}}|{{.State.FinishedAt}}")
 	if err != nil {
 		if isNotFound(err) {
 			return Observed{}, nil
 		}
 		return Observed{}, err
 	}
-	parts := strings.SplitN(strings.TrimSpace(out), "|", 2)
+	parts := strings.SplitN(strings.TrimSpace(out), "|", 5)
 	obs := Observed{Exists: true}
 	if len(parts) > 0 {
 		obs.Running = strings.TrimSpace(parts[0]) == "true"
@@ -210,6 +219,11 @@ func (m *Manager) observe(ctx context.Context) (Observed, error) {
 		if hash != "<no value>" {
 			obs.SpecHash = hash
 		}
+	}
+	if len(parts) == 5 {
+		obs.ID = strings.TrimSpace(parts[2])
+		obs.Restarts, _ = strconv.Atoi(strings.TrimSpace(parts[3]))
+		obs.FinishedAt, _ = time.Parse(time.RFC3339Nano, strings.TrimSpace(parts[4]))
 	}
 	return obs, nil
 }
