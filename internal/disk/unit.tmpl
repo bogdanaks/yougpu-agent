@@ -10,6 +10,7 @@ TimeoutStopSec=1800
 EnvironmentFile={{.EnvFile}}
 ExecStart={{.Command}}
 ExecStop=/bin/fusermount -uz {{.MountPath}}
+ExecStopPost=-/bin/fusermount -uz {{.MountPath}}
 Restart=on-failure
 RestartSec=10
 OOMScoreAdjust=-900

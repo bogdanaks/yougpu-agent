@@ -100,12 +100,17 @@ func (f *fakeSystemd) Poweroff(context.Context) error { f.record("poweroff"); re
 type fakeExec struct {
 	mu    sync.Mutex
 	calls [][]string
+	fail  map[string]error
 }
 
 func (f *fakeExec) Run(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, append([]string{name}, args...))
+	err := f.fail[name]
 	f.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
 	return "Filesystem     1G-blocks  Used Available Use% Mounted on\n/dev/sda1            100G   10G       100G   10% /\n", nil
 }
 
@@ -118,6 +123,18 @@ func (f *fakeExec) find(name string) []string {
 		}
 	}
 	return nil
+}
+
+func (f *fakeExec) all(name string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls {
+		if c[0] == name {
+			out = append(out, strings.Join(c[1:], " "))
+		}
+	}
+	return out
 }
 
 func newTestManager(t *testing.T) (*Manager, *fakeSystemd, string) {
@@ -280,6 +297,18 @@ func TestMountUnitStartsBeforeDockerAndSurvivesOOM(t *testing.T) {
 		if !strings.Contains(body, "\n"+line+"\n") {
 			t.Errorf("unit missing %s:\n%s", line, body)
 		}
+	}
+}
+
+func TestMountUnitDropsTheDeadMountAfterACrash(t *testing.T) {
+	m, _, tmp := newTestManager(t)
+	spec := diskSpec(t, "abc")
+	if err := m.Mount(context.Background(), spec); err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	line := "ExecStopPost=-/bin/fusermount -uz " + spec.MountPath
+	if body := unitBody(t, tmp, "abc"); !strings.Contains(body, "\n"+line+"\n") {
+		t.Fatalf("systemd skips ExecStop when rclone crashes, unit missing %s:\n%s", line, body)
 	}
 }
 

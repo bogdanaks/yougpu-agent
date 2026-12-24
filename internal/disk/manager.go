@@ -168,11 +168,8 @@ func (m *Manager) mountArgs(spec client.AgentDiskSpec, quotaGB int) []string {
 }
 
 func (m *Manager) Mount(ctx context.Context, spec client.AgentDiskSpec) error {
-	if err := os.MkdirAll(spec.MountPath, 0o777); err != nil {
-		return fmt.Errorf("mkdir mount path: %w", err)
-	}
-	if err := os.Chmod(spec.MountPath, 0o777); err != nil {
-		return fmt.Errorf("chmod mount path: %w", err)
+	if err := m.prepareMountPath(ctx, spec.MountPath); err != nil {
+		return err
 	}
 	if err := m.ensureRemote(ctx, spec.ID); err != nil {
 		return err
